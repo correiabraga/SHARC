@@ -33,7 +33,9 @@ struct SharcPackedData
     uint sampleNumData;
 #endif // SHARC_ENABLE_SH_ENCODING
     uint sampleData;
-    uint sampleDataExt;     // SHARC_ENABLE_FADE_ACCELERATION's fading bitmask, or the packed luminance statistic of SHARC_ENABLE_FILTER_MODE (SharcCommon.h): fp32 bits of the M2 second moment, or two fp16 halves - median (low) and MAD of ln luminance (high)
+    uint sampleDataExt;     // SHARC_ENABLE_FADE_ACCELERATION's fading bitmask, or the packed luminance statistic of
+                            // SHARC_ENABLE_FILTER_MODE (SharcCommon.h): the M2 second moment as fp32, or the median
+                            // (low fp16) and the MAD of ln luminance (high fp16)
 };
 
 #if SHARC_ENABLE_GLSL
