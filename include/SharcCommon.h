@@ -176,7 +176,7 @@
 
 #ifndef SHARC_LOG_MAD_INITIAL
 #define SHARC_LOG_MAD_INITIAL                   0.5f    // MAD seed on a voxel's first observed (non-black) frame, in ln
-                                                        // units; decays to the floor in 8 frames at w = 21
+                                                        // units; decays to the floor in 9 frames at w = 21
 #endif
 
 #ifndef SHARC_MEDIAN_UPDATE_LOG_MAD_MIN
