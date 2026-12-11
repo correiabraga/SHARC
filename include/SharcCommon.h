@@ -135,9 +135,9 @@
 #define HASH_GRID_LIMIT_EMPTY_SLOTS             2
 #endif
 
-// per-voxel luminance statistic and the deposit filter of SharcAddVoxelData built on it
-// (SharcParameters::fireflyWidth): streaming median and MAD (median absolute deviation) of ln(luminance), bound at
-// the band edge median * exp(MAD)^(1.4826 width); 0 = neither
+// per-voxel luminance statistic and the frame filter of SharcResolveEntry built on it
+// (SharcResolveParameters::fireflyWidth): streaming median and MAD (median absolute deviation) of ln(luminance) of
+// the frame mean, which is clamped at the band edge median * exp(width * MAD); 0 = neither
 #ifndef SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER
 #define SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER   1
 #endif
@@ -146,35 +146,31 @@
 #error "SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER keeps its luminance statistic in SharcPackedData::sampleDataExt, the word SHARC_ENABLE_FADE_ACCELERATION uses for its fading bitmask: enable one or the other"
 #endif
 
-#define SHARC_LOG_MAD_HALF_WINDOW_MIN           1       // bounds of SharcResolveParameters::logMadHalfWindow N: the
-                                                        // median and MAD track over w = 2N + 1 contributing frames
-#define SHARC_LOG_MAD_HALF_WINDOW_MAX           15
-
-// Defaults of SharcResolveParameters::medianStepScale / madStepScale, the numerators c of the trackers' steps c / w:
-// sqrt(2 pi) / q and 1 / (2 q phi(q)), q = PHI^-1(3/4) = 0.6745, give the noise of an exact median over w frames when
-// ln(luminance) is normal. The trackers converge to the median and MAD of any distribution; another shape only
-// changes that noise-equivalent window (Laplace tails: 0.78 w and 1.24 w, a uniform ln(luminance): 1.08 w and 0.86 w)
-#define SHARC_MEDIAN_STEP_SCALE_DEFAULT         3.72f
-#define SHARC_MAD_STEP_SCALE_DEFAULT            2.33f
+// Default of SharcResolveParameters::luminanceStatsStep, the step s both trackers take per contributing frame: the
+// median moves by s max(MAD, SHARC_MEDIAN_UPDATE_LOG_MAD_MIN) in ln units and the MAD by the factor exp(s), so a larger
+// s follows a change of lighting sooner and is noisier. s replaces three parameters, of which only a quotient reached
+// the trackers: s = stepScale / (2N + 1), stepScale the numerator of the step (one for the median, one for the MAD)
+// and N a half window in contributing frames. So 0.143 = 3 / 21 is stepScale 3 at N = 10, and the former defaults at
+// N = 10, stepScale 3.72 for the median and 2.33 for the MAD, were the steps 0.177 and 0.111.
+#define SHARC_LUMINANCE_STATS_STEP_DEFAULT      0.143f
 
 #ifndef SHARC_LOG_MAD_MIN
 #define SHARC_LOG_MAD_MIN                       0.2f    // floor on the stored MAD of ln(luminance), hence the narrowest
-                                                        // band: exp(0.2) = 1.22x around the median,
-                                                        // 2.1 / 3.6 / 7.2 / 12.8x after the per-path conversion at
-                                                        // 1 / 4 / 16 / 64 paths per frame (width 2.5); exactly 0 means
-                                                        // "no observation yet"
+                                                        // band: exp(0.2) = 1.22x around the median, and a clamp no
+                                                        // lower than exp(0.8) = 2.2x the median at width 4; exactly 0
+                                                        // means "no observation yet"
 #endif
 
 #ifndef SHARC_LOG_MAD_INITIAL
 #define SHARC_LOG_MAD_INITIAL                   0.5f    // MAD seed on a voxel's first observed (non-black) frame, in ln
-                                                        // units; decays to the floor in 9 frames at w = 21
+                                                        // units; decays to the floor in 7 frames at the default step
 #endif
 
 #ifndef SHARC_MEDIAN_UPDATE_LOG_MAD_MIN
 #define SHARC_MEDIAN_UPDATE_LOG_MAD_MIN         0.5f    // floor on the MAD that scales the median's step in
                                                         // SharcUpdateLogStatistics, not on the stored MAD: a tight
-                                                        // voxel still moves its median by at least 9% per frame at
-                                                        // the default step and w = 21, like a freshly seeded record
+                                                        // voxel still moves its median by about 7% per frame at
+                                                        // the default step, like a freshly seeded record
 #endif
 
 #ifndef RW_STRUCTURED_BUFFER
@@ -227,9 +223,6 @@ struct SharcParameters
     HashGridParameters hashGridParameters;
     HashGridData hashGridData;
     float radianceScale;            // quantization factor for atomic radiance accumulation (u32 per channel during SHARC_UPDATE). Start with 1e3f; reduce for large radiance values to prevent overflow
-    float fireflyWidth;             // SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER: width of the deposit filter, in
-                                    // per-path standard deviations of ln(luminance) (SharcFireflyLuminanceBound); a
-                                    // deposit above the bound is clamped to it; <= 0 disables
 
     RW_STRUCTURED_BUFFER(accumulationBuffer, SharcAccumulationData);
     RW_STRUCTURED_BUFFER(resolvedBuffer, SharcPackedData);
@@ -302,7 +295,7 @@ struct SharcLuminanceStats
 #if SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER
     float median;           // streaming median M of the luminance of the frame mean, in the cache's units
     float logMad;           // streaming median of |ln(luminance / M)| (madX), >= SHARC_LOG_MAD_MIN once seeded (exactly
-                            // 0 = no observation yet); robust sigma = 1.4826 * logMad
+                            // 0 = no observation yet)
 #else
     uint unused;            // filter disabled: no statistic (GLSL has no empty structs)
 #endif
@@ -350,18 +343,11 @@ struct SharcResolveParameters
     uint accumulationFrameNum;      // maximum number of frames for the temporal accumulation window
     uint responsiveFrameNum;        // maximum number of frames for the temporal accumulation window used with responsive signal
     uint staleFrameNumMax;          // maximum number of frames without new samples before the cache entry is evicted
-    uint logMadHalfWindow;          // SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER: N, clamped to
-                                    // [SHARC_LOG_MAD_HALF_WINDOW_MIN, SHARC_LOG_MAD_HALF_WINDOW_MAX]; the median and
-                                    // MAD track over 2N + 1 contributing frames (10 gives 21, the cached mean's window
-                                    // at accumulationFrameNum 10)
-    float medianStepScale;          // SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER: the median moves by
-                                    // medianStepScale * MAD / w per contributing frame in ln units, w = 2N + 1;
-                                    // SHARC_MEDIAN_STEP_SCALE_DEFAULT assumes a normal ln(luminance)
-    float madStepScale;             // the MAD of ln(luminance) moves by madStepScale / w per contributing frame;
-                                    // SHARC_MAD_STEP_SCALE_DEFAULT assumes a normal ln(luminance)
-    bool resetLuminanceStats;       // zero every record's luminance statistic this frame, keeping radiance and
-                                    // counters: the median / MAD re-seed from the next frame mean; for a clean
-                                    // comparison after a settings change
+    float fireflyWidth;             // SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER: width of the frame filter, in MADs
+                                    // of ln(luminance) (SharcFireflyLuminanceBound); a frame mean above the bound is
+                                    // clamped to it; <= 0 disables
+    float luminanceStatsStep;       // SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER: step of the median and MAD
+                                    // trackers per contributing frame (SHARC_LUMINANCE_STATS_STEP_DEFAULT)
     uint frameIndex;
 };
 
@@ -575,14 +561,16 @@ float SharcRadianceLuma(SharcRadianceData radianceData)
 }
 
 // Luminance spread support. SharcResolveEntry maintains SharcPackedData::sampleDataExt from the frame means it sees
-// (only the resolve pass writes it); the UPDATE path reads it for the deposit filter in SharcAddVoxelData
-// (SharcParameters::fireflyWidth > 0); the QUERY path is unchanged. With SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER
-// the statistic is a streaming median M of the luminance and median absolute deviation madX of ln(luminance), one
-// stochastic gradient step per contributing frame (Knowledge.md, section 12), with 1.4826 madX estimating the sigma of
-// a lognormal signal; the filter clamps a deposit above the band edge M exp(madX)^k converted to the scale of one path
-// (WorknotesSharcAcceptanceFilter.md). Medians resist a spike population far better than a second moment, but each
-// observation is a frame mean of n deposits, so a spike fraction p reaches 1 - (1 - p)^n of them. Without the macro
-// there is no statistic and no filter, and sampleDataExt stays with SHARC_ENABLE_FADE_ACCELERATION.
+// and clamps a frame mean above the statistic's band before blending it into the cached mean
+// (SharcResolveParameters::fireflyWidth > 0); only the resolve pass writes the word, only it and the accessor
+// SharcGetCachedLogStatistics read it, and the UPDATE and QUERY paths are unchanged. With
+// SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER the statistic is a streaming median M of the luminance and median
+// absolute deviation madX of ln(luminance), one stochastic gradient step per contributing frame (Knowledge.md,
+// section 12). Statistic and filter work on one quantity, the frame mean, and assume no distribution for it: half of
+// the frame means lie within the factor exp(madX) of M, and the filter's width counts MADs. Medians resist a spike
+// population far better than a second moment, but each observation is a frame mean of n deposits, so a spike fraction
+// p reaches 1 - (1 - p)^n of them. Without the macro there is no statistic and no filter, and sampleDataExt stays with
+// SHARC_ENABLE_FADE_ACCELERATION.
 
 // Luminance is SharcLuma / SharcRadianceLuma above.
 
@@ -592,22 +580,23 @@ float SharcRadianceLuma(SharcRadianceData radianceData)
 // (Knowledge.md, section 12): stochastic gradient descent on the mean absolute error, one observation per contributing
 // frame. Both tests use the previous state and L itself, so no logarithm is taken: s = sign(L - M), and L lies outside
 // the band [M / D, M D], D = exp(madX), exactly when |ln(L / M)| > madX. Then
-//     M <- M exp(eta_m madX s),  madX <- madX exp(eta_u r),  r = +1 outside the band, -1 strictly inside, 0 on an edge,
+//     M <- M exp(eta madX s),  madX <- madX exp(eta r),  r = +1 outside the band, -1 strictly inside, 0 on an edge,
 // so each estimate settles where half of its observations fall on either side (the median, by definition), and the madX
-// factors exp(+-eta_u) cancel exactly. eta_m = medianStep and eta_u = madStep are medianStepScale / w and
-// madStepScale / w (SharcResolveParameters), w = 2 logMadHalfWindow + 1; the defaults 3.72 and 2.33 give the noise of
-// an exact median over w frames when ln L is normal (SHARC_MEDIAN_STEP_SCALE_DEFAULT).
+// factors exp(+-eta) cancel exactly. eta = statsStep is SharcResolveParameters::luminanceStatsStep
+// (SHARC_LUMINANCE_STATS_STEP_DEFAULT). No distribution is assumed. A larger step follows a change sooner and is
+// noisier; madX is measured around the jittering M, so from a step of about 0.5 it reads too large, and near 1 the pair
+// is unstable.
 // The median's step is scaled by max(madX, SHARC_MEDIAN_UPDATE_LOG_MAD_MIN): a voxel with tight frame means then
 // follows a change of level at least at the pace of a freshly seeded record without widening its band, which the floor
-// on the stored madX would also do; below the clamp the median's noise-equivalent window shrinks to
-// w madX / SHARC_MEDIAN_UPDATE_LOG_MAD_MIN.
+// on the stored madX would also do; below the clamp the median is as noisy as with a step larger by
+// SHARC_MEDIAN_UPDATE_LOG_MAD_MIN / madX.
 // The stored madX is floored at SHARC_LOG_MAD_MIN, so exactly 0 (a fresh or evicted record, or one that has only seen
-// black frames) means "no observation yet", and the first observed frame seeds M with L and madX with a prior. Black
-// frames carry no information about the spread of a lognormal signal and are skipped.
-// The trackers see the frame means of the clamped deposits: a clamped deposit still lands and counts, so the filter
-// cannot lock out a change of level (the reason section 12 feeds every sample unfiltered), and the unclamped stream
-// would widen the band (24% against 54% of the firefly energy removed at 64 paths per frame, simulated).
-void SharcUpdateLogStatistics(inout SharcLuminanceStats stats, float lumaFrame, float medianStep, float madStep)
+// black frames) means "no observation yet", and the first observed frame seeds M with L and madX with a prior. A black
+// frame has no logarithm and is skipped.
+// SharcResolveEntry passes the frame mean before its clamp (as section 12 feeds every sample unfiltered), so the
+// filter reaches the statistic only through cache resampling. At a width above 1 the clamped mean would step the
+// trackers identically: both tests only ask on which side of M and of the band's edges L lies.
+void SharcUpdateLogStatistics(inout SharcLuminanceStats stats, float lumaFrame, float statsStep)
 {
     if (!(lumaFrame > 0.0f))
         return;
@@ -624,64 +613,34 @@ void SharcUpdateLogStatistics(inout SharcLuminanceStats stats, float lumaFrame, 
     float outsideBand = (lumaFrame > stats.median * band || lumaFrame * band < stats.median) ? 1.0f
         : ((lumaFrame < stats.median * band && lumaFrame * band > stats.median) ? -1.0f 
         : 0.0f);
-    stats.median *= exp(medianStep * max(stats.logMad, SHARC_MEDIAN_UPDATE_LOG_MAD_MIN) * aboveMedian);
-    stats.logMad = max(stats.logMad * exp(madStep * outsideBand), SHARC_LOG_MAD_MIN);
+    stats.median *= exp(statsStep * max(stats.logMad, SHARC_MEDIAN_UPDATE_LOG_MAD_MIN) * aboveMedian);
+    stats.logMad = max(stats.logMad * exp(statsStep * outsideBand), SHARC_LOG_MAD_MIN);
 }
 
-// Standard deviation of ln(luminance) implied by the MAD when the luminance is lognormal: 1 / PHI^-1(0.75) = 1.4826.
-// Dimensionless.
-float SharcRobustLogSigma(SharcLuminanceStats stats)
+// Bound of the median absolute deviation filter (Knowledge.md, section 12, Use 3). Section 12 accepts a sample x inside
+// the band [M D^-k, M D^k], D = exp(madX): |ln(x / M)| of at most k MADs, k = fireflyWidth. Two changes adapt it to
+// SHaRC:
+//   - one-sided: fireflies are bright, and a dark frame mean raised to a bound would add energy;
+//   - a frame mean above the edge is clamped to it, not rejected (see SharcResolveEntry).
+// The exponent is capped at 69, which keeps M e^69 below FLT_MAX for any stored M (fp16, at most 65504).
+// Returns the luminance a frame mean may reach before it is clamped, or 0 when the filter is off or the voxel has no
+// estimate yet (the filter then passes everything).
+float SharcFireflyLuminanceBound(SharcLuminanceStats stats, float fireflyWidth)
 {
-    return 1.4826f * stats.logMad;
-}
-
-// Deposit bound of the median absolute deviation filter (Knowledge.md, section 12, Use 3). Section 12 accepts a sample
-// x inside the band [M D^-k, M D^k], D = exp(madX), k = 1.4826 width: a robust Z-score |ln(x / M)| / (1.4826 madX) of
-// at most width. Three changes adapt it to SHaRC:
-//   - one-sided: fireflies are bright, and a dark deposit raised to a bound would add energy;
-//   - a deposit above the edge is clamped to it, not rejected (see SharcAddVoxelData);
-//   - the band is converted to the scale of one path. M and madX describe the voxel's FRAME MEANS, each over the n
-//     paths counted that frame (SharcUpdateHit counts a path's own deposit; its back-propagated pieces and the sky
-//     radiance of SharcUpdateMiss add radiance but no count), and one path spreads much wider than a mean of n. Under
-//     the lognormal assumption the mean of n lognormals is again close to lognormal (Fenton-Wilkinson) with its squared
-//     coefficient of variation divided by n, which converts the frame scale sigma_f = 1.4826 madX to the scale of one
-//     path:
-//         sigma_p^2 = ln(1 + n (exp(sigma_f^2) - 1)),   ln M_p = ln M + (sigma_f^2 - sigma_p^2) / 2,
-//     and the band edge becomes M_p exp(width sigma_p). Every SharcAddVoxelData call (own deposit, back-propagated
-//     piece or miss) is tested on its own against this per-path bound, which is conservative: a piece never exceeds its
-//     path's total.
-// n is read back from the record. The resolve pass keeps accumulatedSampleNum as an EWMA, scaled by
-// A / (accumulatedFrameNum + 1) on every contributing resolve (A = accumulationFrameNum) while idle frames advance
-// accumulatedFrameNum (F) and staleFrameNum (S) without clamping, so a voxel visited every S + 1 frames settles at
-// W = n (F + 1) / (S + 1) and n = W (S + 1) / (F + 1); the raw W / F would read n low by the duty cycle of a sparsely
-// visited voxel and pull the bound back towards the frame scale. n still reads low by K / (K + 1) after K contributing
-// frames before the window saturates, high on the first frame back from a long idle run (that frame passes unfiltered)
-// and low for about A frames after it.
-// Nothing overflows for any stored madX: ln(1 + n (e^v - 1)) = v + ln(n - (n - 1) e^-v), whose log argument lies in
-// [1, n], and the exponent is capped at 69, which keeps M e^69 below FLT_MAX for any stored M (fp16, at most 65504).
-// Returns the luminance a deposit may reach before it is clamped, or 0 when the voxel has no estimate yet (the filter
-// then passes everything).
-float SharcFireflyLuminanceBound(in SharcParameters sharcParameters, SharcVoxelData voxelData)
-{
-    SharcLuminanceStats luminance = SharcUnpackLuminanceStats(voxelData.sampleDataExt);
-    if (luminance.logMad == 0.0f || voxelData.accumulatedSampleNum <= SHARC_SAMPLE_NUM_THRESHOLD)
+    if (fireflyWidth <= 0.0f || stats.logMad == 0.0f)
         return 0.0f;
 
-    float sigmaFrame = SharcRobustLogSigma(luminance);
-    float pathsPerFrame = max(voxelData.accumulatedSampleNum * (float(voxelData.staleFrameNum) + 1.0f) * rcp(float(voxelData.accumulatedFrameNum) + 1.0f), 1.0f);
-    float varFrame = sigmaFrame * sigmaFrame;
-    float varPath = varFrame + log(pathsPerFrame - (pathsPerFrame - 1.0f) * exp(-varFrame));
-    return luminance.median * exp(min(0.5f * (varFrame - varPath) + sharcParameters.fireflyWidth * sqrt(varPath), 69.0f));
+    return stats.median * exp(min(fireflyWidth * stats.logMad, 69.0f));
 }
 
 // New accessor alongside SharcGetCachedRadiance; that function is not modified. Returns the voxel's ln-luminance median
-// and robust sigma, or false (zeros) when there is no entry, no samples, or no observed frame yet (MAD still 0).
-// Early values are dominated by the prior: the first observed frame returns sigma = 1.4826 * SHARC_LOG_MAD_INITIAL, and
-// the trackers need about a window (2 logMadHalfWindow + 1) of observed frames to settle on the voxel's own spread.
-bool SharcGetCachedLogStatistics(in SharcParameters sharcParameters, in SharcHitData sharcHitData, out float logMedian, out float robustSigma)
+// and MAD, or false (zeros) when there is no entry, no samples, or no observed frame yet (MAD still 0).
+// Early values are dominated by the prior: the first observed frame returns SHARC_LOG_MAD_INITIAL, and each observed
+// frame moves the MAD by the factor exp(luminanceStatsStep) at most (e in 7 frames at the default step).
+bool SharcGetCachedLogStatistics(in SharcParameters sharcParameters, in SharcHitData sharcHitData, out float logMedian, out float logMad)
 {
     logMedian = 0.0f;
-    robustSigma = 0.0f;
+    logMad = 0.0f;
 
     HashGridKey hashGridKey;
     HashGridIndex cacheIndex = HashGridFindEntry(sharcParameters.hashGridData, sharcHitData.positionWorld, sharcHitData.normalWorld, sharcParameters.hashGridParameters, hashGridKey);
@@ -694,7 +653,7 @@ bool SharcGetCachedLogStatistics(in SharcParameters sharcParameters, in SharcHit
         return false;
 
     logMedian = log(luminance.median);
-    robustSigma = SharcRobustLogSigma(luminance);
+    logMad = luminance.logMad;
     return true;
 }
 
@@ -702,20 +661,6 @@ bool SharcGetCachedLogStatistics(in SharcParameters sharcParameters, in SharcHit
 
 void SharcAddVoxelData(in SharcParameters sharcParameters, HashGridIndex hashGridIndex, float3 sampleValue, float3 sampleWeight, float3 sampleDirection, float sampleDirectionWeight, uint sampleData)
 {
-#if SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER
-    // Deposit filter: a deposit above the voxel's bound is scaled down to it and still deposited and counted, never
-    // dropped, since a dropped deposit cannot be told from an absent one and dropping could starve the voxel into
-    // eviction or hide a real brightening (Experiment 1). Costs one 16-byte read of the resolved record per deposit
-    // while enabled.
-    if (sharcParameters.fireflyWidth > 0.0f)
-    {
-        float bound = SharcFireflyLuminanceBound(sharcParameters, SharcGetVoxelData(sharcParameters.resolvedBuffer, hashGridIndex));
-        float luminanceCur = SharcLuma(sampleValue * sampleWeight);
-        if (bound > 0.0f && luminanceCur > bound)
-            sampleWeight *= bound / luminanceCur;
-    }
-#endif // SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER
-
 #if SHARC_ENABLE_SH_ENCODING
     SharcRadianceData scaledSample = SharcEncodeRadiance(sampleValue * sampleWeight, sampleDirection, sampleDirectionWeight);
     int4 scaledLuminanceSH = int4(scaledSample.luminanceSH * sharcParameters.radianceScale);
@@ -1110,11 +1055,6 @@ void SharcResolveEntry(uint entryIndex, SharcParameters sharcParameters, SharcRe
         uint bit = 1u << bitOffset;
         BUFFER_AT_OFFSET(sharcParameters.resolvedBuffer, entryIndex).sampleDataExt = resolvedData.sampleDataExt | bit;
 #endif // SHARC_ENABLE_FADE_ACCELERATION
-#if SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER
-        // an idle record is not rewritten below, so the reset must reach it here
-        if (resolveParameters.resetLuminanceStats)
-            BUFFER_AT_OFFSET(sharcParameters.resolvedBuffer, entryIndex).sampleDataExt = 0;
-#endif
         return;
     }
 
@@ -1161,11 +1101,6 @@ void SharcResolveEntry(uint entryIndex, SharcParameters sharcParameters, SharcRe
     SharcRadianceData accumulatedRadiance = SharcGetAccumulatedRadianceData(accumulatedData, sharcParameters.radianceScale, sampleNum);
     SharcRadianceData accumulatedRadiancePrev = sharcVoxelData.accumulatedRadiance;
     uint accumulationFrameNum = clamp(isResponsiveSignal ? resolveParameters.responsiveFrameNum : resolveParameters.accumulationFrameNum, SHARC_ACCUMULATED_FRAME_NUM_MIN, SHARC_ACCUMULATED_FRAME_NUM_MAX);
-#if SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER
-    // after the probe above, so that a recovered record is reset too; the unpack of 0 is the "no statistic yet" state,
-    // from which this frame's mean seeds the statistic below
-    SharcLuminanceStats luminance = SharcUnpackLuminanceStats(resolveParameters.resetLuminanceStats ? 0u : sharcVoxelData.sampleDataExt);
-#endif
     if (accumulatedFrameNum > accumulationFrameNum)
     {
         float normalizationScale = float(accumulationFrameNum) / float(accumulatedFrameNum);
@@ -1191,12 +1126,17 @@ void SharcResolveEntry(uint entryIndex, SharcParameters sharcParameters, SharcRe
     float sampleTotalInv = rcp(sampleNumPrev + sampleNum);
 
 #if SHARC_ENABLE_MEDIAN_ABSOLUTE_DEVIATION_FILTER
-    // This frame's mean is one observation of the stream, so the median and MAD describe frame means, not paths. A
-    // fresh record (MAD 0) is seeded here; one recovered by the linear probe above keeps its statistics.
-    uint logMadHalfWindow = clamp(resolveParameters.logMadHalfWindow, SHARC_LOG_MAD_HALF_WINDOW_MIN, SHARC_LOG_MAD_HALF_WINDOW_MAX);
-    float window = 2.0f * float(logMadHalfWindow) + 1.0f;
-    SharcUpdateLogStatistics(luminance, SharcRadianceLuma(accumulatedRadiance),
-        resolveParameters.medianStepScale / window, resolveParameters.madStepScale / window);
+    // Frame filter: a frame mean above the band of the voxel's statistic is scaled down to the band's edge before it is
+    // blended below, and keeps its sample count, so a clamped frame weighs as much as any other and the voxel can
+    // neither starve nor miss a real brightening. The statistic then takes this frame's mean, before the clamp, as one
+    // observation: the median and MAD describe frame means, not paths. A fresh record (MAD 0) passes unclamped and is
+    // seeded here; one recovered by the linear probe above keeps its statistics.
+    SharcLuminanceStats luminance = SharcUnpackLuminanceStats(sharcVoxelData.sampleDataExt);
+    float lumaFrame = SharcRadianceLuma(accumulatedRadiance);
+    float lumaBound = SharcFireflyLuminanceBound(luminance, resolveParameters.fireflyWidth);
+    if (lumaBound > 0.0f && lumaFrame > lumaBound)
+        accumulatedRadiance = SharcScaleRadianceData(accumulatedRadiance, lumaBound / lumaFrame);
+    SharcUpdateLogStatistics(luminance, lumaFrame, resolveParameters.luminanceStatsStep);
 #endif
 
     accumulatedRadiance = SharcAddRadianceData(SharcScaleRadianceData(accumulatedRadiancePrev, sampleNumPrev * sampleTotalInv), SharcScaleRadianceData(accumulatedRadiance, sampleNum * sampleTotalInv));
